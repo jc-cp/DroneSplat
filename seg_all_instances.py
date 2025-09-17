@@ -194,6 +194,45 @@ def save_label_maps_as_json(label_maps: Dict[str, Any], output_file_path: str) -
         print(f"Error saving label maps: {e}")
 
 
+def update_label_maps_json(img_name: str, label_map: List, output_file_path: str) -> None:
+    """
+    Update the JSON file with a single image's label map (memory-efficient streaming approach).
+    
+    Args:
+        img_name: Image name
+        label_map: Label map data for this image
+        output_file_path: Output JSON file path
+    """
+    try:
+        # Load existing data if file exists
+        existing_data = {}
+        if os.path.exists(output_file_path):
+            try:
+                with open(output_file_path, 'r') as json_file:
+                    existing_data = json.load(json_file)
+            except (json.JSONDecodeError, FileNotFoundError):
+                existing_data = {}
+        
+        # Add new label map
+        existing_data[img_name] = label_map
+        
+        # Save updated data
+        with open(output_file_path, 'w') as json_file:
+            json.dump(existing_data, json_file)
+            
+    except Exception as e:
+        print(f"Error updating label maps JSON: {e}")
+
+
+def clear_gpu_memory() -> None:
+    """
+    Clear GPU memory cache to prevent memory accumulation.
+    """
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+
 def load_sam2_model(model_cfg: str, model_checkpoint: str) -> SAM2AutomaticMaskGenerator:
     """
     Load SAM2 model and create automatic mask generator.
@@ -218,20 +257,22 @@ def load_sam2_model(model_cfg: str, model_checkpoint: str) -> SAM2AutomaticMaskG
 
 
 def process_image(image_path: str, mask_generator: SAM2AutomaticMaskGenerator, 
-                 output_dir: str) -> Tuple[str, np.ndarray]:
+                 output_dir: str, output_json_path: str) -> bool:
     """
-    Process a single image and generate masks and label map.
+    Process a single image and generate masks and label map with immediate disk saves.
     
     Args:
         image_path: Image file path
         mask_generator: SAM2 mask generator
         output_dir: Output directory
+        output_json_path: Path to the JSON file for streaming updates
         
     Returns:
-        Tuple[str, np.ndarray]: Image name and label map data
+        bool: True if processing succeeded, False otherwise
     """
     try:
         print(f"Processing image: {image_path}")
+        
         # Open image and get dimensions
         image = Image.open(image_path)
         width, height = image.size
@@ -256,19 +297,24 @@ def process_image(image_path: str, mask_generator: SAM2AutomaticMaskGenerator,
         plt.savefig(output_file_path, bbox_inches=None, pad_inches=0)
         plt.close()
         
-        # Create label map
+        # Create label map and immediately save to JSON (streaming approach)
         img_name = os.path.basename(image_path)
         label_map_data = create_label_map(img_name, merged_masks, (height, width))
+        update_label_maps_json(img_name, label_map_data['label_map'], output_json_path)
         
-        return img_name, label_map_data['label_map']
+        # Explicit cleanup to free memory
+        del image, image_array, masks, merged_masks, label_map_data
+        
+        return True
+        
     except Exception as e:
         print(f"Error processing image {image_path}: {e}")
-        return None, None
+        return False
 
 
 def main() -> None:
     """
-    Main function to process all images and save results.
+    Main function to process all images and save results with memory-efficient streaming.
     """
     # Parse arguments and setup GPU acceleration
     args = parse_arguments()
@@ -294,23 +340,26 @@ def main() -> None:
             print(f"Warning: No image files found in {images_dir}")
             return
             
-        # Output directory
+        # Output directory and JSON path
         output_dir = os.path.join(args.image_dir, 'masks')
         os.makedirs(output_dir, exist_ok=True)
+        output_json_path = os.path.join(output_dir, 'masks.json')
         
-        # Process all images
-        all_label_maps = {}
-        for image_path in tqdm(image_paths, desc="Processing images"):
-            img_name, label_map = process_image(image_path, mask_generator, output_dir)
-            if img_name and label_map is not None:
-                all_label_maps[img_name] = label_map
+        # Process images one-by-one with memory management
+        processed_count = 0
+        for i, image_path in enumerate(tqdm(image_paths, desc="Processing images")):
+            success = process_image(image_path, mask_generator, output_dir, output_json_path)
+            if success:
+                processed_count += 1
+            
+            # Clear GPU memory every few images to prevent accumulation
+            if (i + 1) % 5 == 0:
+                clear_gpu_memory()
         
-        # Save all label maps
-        if all_label_maps:
-            output_json_path = os.path.join(output_dir, 'masks.json')
-            save_label_maps_as_json(all_label_maps, output_json_path)
+        if processed_count > 0:
+            print(f"Successfully processed {processed_count}/{len(image_paths)} images")
         else:
-            print("Warning: No label maps were generated")
+            print("Warning: No images were successfully processed")
             
     except Exception as e:
         print(f"Error: {e}")
