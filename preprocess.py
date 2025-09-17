@@ -262,7 +262,7 @@ if __name__ == '__main__':
         print(f"Found {len(img_list)} images")
         
         print("Loading images...")
-        images, ori_size = load_images(img_folder_path, size=512) 
+        images, ori_size = load_images(img_folder_path, size=args.image_size) 
         log_memory_usage("after loading images")
         
         start_time = time.time()
