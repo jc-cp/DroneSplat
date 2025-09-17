@@ -228,27 +228,6 @@ if __name__ == '__main__':
         start_time = time.time()
 
         print("Creating image pairs...")
-        # Limit the number of images to reduce memory usage
-        max_images = min(len(images), 30)  # Limit to 30 images to reduce pairs
-        if len(images) > max_images:
-            print(f"Limiting to {max_images} images (from {len(images)}) to reduce memory usage")
-            # Select images evenly distributed across the sequence
-            step = len(images) // max_images
-            selected_indices = list(range(0, len(images), step))[:max_images]
-            selected_images = [images[i] for i in selected_indices]
-            selected_img_list = [img_list[i] for i in selected_indices]
-            
-            # Update the train/test lists to match selected images
-            train_img_list = [name for name in train_img_list if name in selected_img_list]
-            test_img_list = [name for name in test_img_list if name in selected_img_list]
-            
-            print(f"Selected {len(selected_images)} images: {selected_img_list}")
-            print(f"Updated train list: {len(train_img_list)} images")
-            print(f"Updated test list: {len(test_img_list)} images")
-            
-            images = selected_images
-            img_list = selected_img_list
-        
         pairs = make_pairs(images, scene_graph='complete', prefilter=None, symmetrize=True)
         print(f"Created {len(pairs)} image pairs")
         log_memory_usage("after creating pairs")
@@ -288,18 +267,72 @@ if __name__ == '__main__':
             init = "known_poses"
 
         print(f"Computing global alignment with {niter} iterations...")
+        
+        # Optimize memory usage for global alignment
+        print("Optimizing memory before global alignment...")
+        
+        # Move model to CPU to free GPU memory for alignment
+        model = model.cpu()
+        cleanup_memory()
+        log_memory_usage("after moving model to CPU")
+        
+        # Use smaller learning rate and fewer iterations to reduce memory pressure
+        optimized_lr = min(lr, 0.005)  # Cap learning rate
+        optimized_niter = min(niter, 150)  # Reduce iterations if needed
+        
+        if niter != optimized_niter or lr != optimized_lr:
+            print(f"Optimizing parameters: lr={lr}->{optimized_lr}, niter={niter}->{optimized_niter}")
+        
         # Free up inference outputs to save memory
         del output
         cleanup_memory()
         
-        loss = compute_global_alignment(scene=scene, init=init, niter=niter, schedule=schedule, lr=lr, focal_avg=args.focal_avg)
-        log_memory_usage("after global alignment")
-        cleanup_memory()
-        
-        print("Cleaning point cloud...")
-        scene = scene.clean_pointcloud()
-        log_memory_usage("after cleaning point cloud")
-        cleanup_memory()
+        try:
+            loss = compute_global_alignment(
+                scene=scene, 
+                init=init, 
+                niter=optimized_niter, 
+                schedule=schedule, 
+                lr=optimized_lr, 
+                focal_avg=args.focal_avg
+            )
+            log_memory_usage("after global alignment")
+            cleanup_memory()
+            
+            print("Cleaning point cloud...")
+            scene = scene.clean_pointcloud()
+            log_memory_usage("after cleaning point cloud")
+            cleanup_memory()
+            
+        except Exception as alignment_error:
+            print(f"Global alignment failed: {alignment_error}")
+            print("Attempting with even more conservative settings...")
+            cleanup_memory()
+            
+            # Try with very conservative settings
+            conservative_niter = min(50, niter // 4)
+            conservative_lr = 0.001
+            
+            try:
+                loss = compute_global_alignment(
+                    scene=scene, 
+                    init=init, 
+                    niter=conservative_niter, 
+                    schedule=schedule, 
+                    lr=conservative_lr, 
+                    focal_avg=args.focal_avg
+                )
+                print(f"Global alignment succeeded with conservative settings (niter={conservative_niter}, lr={conservative_lr})")
+                log_memory_usage("after conservative global alignment")
+                cleanup_memory()
+                
+                scene = scene.clean_pointcloud()
+                log_memory_usage("after cleaning point cloud")
+                cleanup_memory()
+                
+            except Exception as final_error:
+                print(f"Even conservative global alignment failed: {final_error}")
+                raise RuntimeError(f"Global alignment failed with all attempted settings: {final_error}") from alignment_error
         
     except Exception as e:
         print(f"Error during global alignment: {e}")
@@ -368,13 +401,22 @@ if __name__ == '__main__':
         print("Generating training point cloud...")
         ## train pts3d
         train_img_indices = [img_list.index(img) for img in train_img_list]
+        
+        # Process point cloud data more efficiently
+        print(f"Processing {len(train_img_indices)} training images...")
         pts_4_3dgs_train = np.concatenate([pts3d[i][confidence_masks[i]] for i in train_img_indices])
-        print("pts_4_3dgs_train", pts_4_3dgs_train.shape)
+        print(f"Generated training point cloud: {pts_4_3dgs_train.shape}")
+        
         color_4_3dgs_train = np.concatenate([imgs[i][confidence_masks[i]] for i in train_img_indices])
         confidance_map_train = np.concatenate([confidence_map[i][confidence_masks[i]] for i in train_img_indices])
         
         output_train_colmap_path = os.path.join(output_colmap_path, "points3D.ply")
         print(f"Saving training point cloud to {output_train_colmap_path}")
+        
+        # Ensure we have enough points
+        if len(pts_4_3dgs_train) < 100:
+            print(f"Warning: Only {len(pts_4_3dgs_train)} points in training set, this may cause issues")
+        
         storePly(output_train_colmap_path, pts_4_3dgs_train, (color_4_3dgs_train * 255.0).astype(np.uint8), confidance_map_train.astype(np.uint8))
 
         np.save(output_colmap_path + "/confidence_map_train.npy", confidance_map_train)
