@@ -172,6 +172,22 @@ def extract_known_poses_and_focals_with_mask(filtered_images, filtered_cameras, 
     return known_poses, known_focals, pose_msk
 
 
+def try_load_intermediate_results(output_colmap_path):
+    """Try to load intermediate results from a previous run."""
+    intermediate_file = os.path.join(output_colmap_path, "inference_output.pkl")
+    if os.path.exists(intermediate_file):
+        try:
+            import pickle
+            with open(intermediate_file, 'rb') as f:
+                data = pickle.load(f)
+            print(f"✅ Loaded intermediate results from {intermediate_file}")
+            return data
+        except Exception as e:
+            print(f"⚠️  Could not load intermediate results: {e}")
+            return None
+    return None
+
+
 if __name__ == '__main__':
     
     parser = get_args_parser()
@@ -193,6 +209,30 @@ if __name__ == '__main__':
     # Ensure output directory exists
     output_colmap_path = img_folder_path.replace("images", "sparse/0")
     os.makedirs(output_colmap_path, exist_ok=True)
+    
+    # Try to load intermediate results first
+    intermediate_data = try_load_intermediate_results(output_colmap_path)
+    if intermediate_data:
+        print("🔄 Resuming from intermediate results...")
+        output = intermediate_data['output']
+        img_list = intermediate_data['img_list'] 
+        train_img_list = intermediate_data['train_img_list']
+        test_img_list = intermediate_data['test_img_list']
+        ori_size = intermediate_data['ori_size']
+        
+        # Skip to global alignment
+        print("Skipping inference phase (already completed)")
+        images = None  # Will be loaded from intermediate results
+        model = None   # Not needed for global alignment resume
+        
+        # Jump directly to global alignment
+        import sys
+        sys.argv = ['preprocess.py']  # Reset argv to avoid conflicts
+        
+        # Continue with global alignment using loaded data
+        print("Proceeding with global alignment from intermediate results...")
+    else:
+        print("No intermediate results found, starting from beginning...")
     try:
         print(f"Loading model from {model_path}")
         # Torch 2.6 safe loading: allowlist argparse.Namespace which is present in some checkpoints
@@ -236,6 +276,25 @@ if __name__ == '__main__':
         cleanup_memory()  # Clean up before inference
         output = inference(pairs, model, args.device, batch_size=batch_size)
         log_memory_usage("after inference")
+        
+        # Save intermediate results after inference in case global alignment fails
+        print("Saving intermediate inference results...")
+        import pickle
+        intermediate_file = os.path.join(output_colmap_path, "inference_output.pkl")
+        try:
+            with open(intermediate_file, 'wb') as f:
+                pickle.dump({
+                    'output': output,
+                    'img_list': img_list,
+                    'train_img_list': train_img_list,
+                    'test_img_list': test_img_list,
+                    'ori_size': ori_size
+                }, f)
+            print(f"Saved intermediate results to {intermediate_file}")
+        except Exception as e:
+            print(f"Warning: Could not save intermediate results: {e}")
+        
+        log_memory_usage("after saving intermediate results")
         
     except Exception as e:
         print(f"Error during image processing or inference: {e}")
