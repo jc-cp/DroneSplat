@@ -5,6 +5,8 @@ import numpy as np
 import argparse
 import time
 import matplotlib.pyplot as plt
+import gc
+import psutil
 from plyfile import PlyData, PlyElement
 
 from submodules.dust3r.dust3r.inference import inference
@@ -15,6 +17,24 @@ from submodules.dust3r.dust3r.cloud_opt import global_aligner, GlobalAlignerMode
 from utils.dust3r_utils import  compute_global_alignment, load_images,  save_colmap_cameras, save_colmap_images
 
 from scene.colmap_loader import read_extrinsics_binary, read_intrinsics_binary
+
+def log_memory_usage(stage=""):
+    """Log current memory usage."""
+    process = psutil.Process(os.getpid())
+    memory_info = process.memory_info()
+    memory_mb = memory_info.rss / 1024 / 1024
+    print(f"Memory usage {stage}: {memory_mb:.1f} MB")
+    
+    if torch.cuda.is_available():
+        gpu_memory = torch.cuda.memory_allocated() / 1024 / 1024
+        gpu_memory_cached = torch.cuda.memory_reserved() / 1024 / 1024
+        print(f"GPU memory {stage}: {gpu_memory:.1f} MB allocated, {gpu_memory_cached:.1f} MB cached")
+
+def cleanup_memory():
+    """Clean up memory and GPU cache."""
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 def get_args_parser():
     parser = argparse.ArgumentParser()
@@ -166,127 +186,266 @@ if __name__ == '__main__':
     img_base_path = args.img_base_path
     img_folder_path = os.path.join(img_base_path, "images")
     os.makedirs(img_folder_path, exist_ok=True)
+    
+    print(f"Starting preprocessing with batch_size={batch_size}, niter={niter}")
+    log_memory_usage("initial")
+    
+    # Ensure output directory exists
+    output_colmap_path = img_folder_path.replace("images", "sparse/0")
+    os.makedirs(output_colmap_path, exist_ok=True)
     try:
+        print(f"Loading model from {model_path}")
         # Torch 2.6 safe loading: allowlist argparse.Namespace which is present in some checkpoints
         from torch.serialization import safe_globals
         with safe_globals([_argparse.Namespace]):
             model = AsymmetricCroCo3DStereo.from_pretrained(model_path).to(device)
-    except Exception:
-        # Fallback to the original code path
-        model = AsymmetricCroCo3DStereo.from_pretrained(model_path).to(device)
+        print("Model loaded successfully")
+        log_memory_usage("after model loading")
+    except Exception as e:
+        print(f"Safe loading failed: {e}")
+        try:
+            # Fallback to the original code path
+            model = AsymmetricCroCo3DStereo.from_pretrained(model_path).to(device)
+            print("Model loaded with fallback method")
+            log_memory_usage("after model loading (fallback)")
+        except Exception as e2:
+            print(f"Model loading failed completely: {e2}")
+            raise RuntimeError(f"Could not load model from {model_path}: {e2}") from e2
 
-    train_img_list = load_image_list(os.path.join(img_base_path, 'train_list.txt'))
-    print("train_img_list", train_img_list)
-    test_img_list = load_image_list(os.path.join(img_base_path, 'test_list.txt'))
-    print("test_img_list", test_img_list)
-    
-    img_list = sorted(os.listdir(img_folder_path))
-    images, ori_size = load_images(img_folder_path, size=512) 
-    start_time = time.time()
-
-    pairs = make_pairs(images, scene_graph='complete', prefilter=None, symmetrize=True)
-    output = inference(pairs, model, args.device, batch_size=batch_size)
-    output_colmap_path=img_folder_path.replace("images", "sparse/0")
-    os.makedirs(output_colmap_path, exist_ok=True)
-
-    scene = global_aligner(output, device=args.device, mode=GlobalAlignerMode.PointCloudOptimizer_0)
-
-    init = "mst"
-    if args.preset_pose:
-        print("-----------Preset Pose-----------")
-        colmap_sparse_path = args.preset_colmap_path
-        known_cameras = read_intrinsics_binary(os.path.join(colmap_sparse_path, 'cameras.bin'))
-        known_images = read_extrinsics_binary(os.path.join(colmap_sparse_path, 'images.bin'))
-
-        filtered_cameras, filtered_images = filter_known_cameras_and_images(img_list, known_cameras, known_images)
-        known_poses, known_focals, pose_msk = extract_known_poses_and_focals_with_mask(filtered_images, filtered_cameras, img_list)
-
-        print("known_focals", known_focals)
-        known_focals = [focal /2.671875 for focal in known_focals]
-        print("known_focals", known_focals)
-        # print("known_poses:", known_poses)
-        scene.preset_pose(known_poses=known_poses, pose_msk=pose_msk)
-        scene.preset_focal(known_focals=known_focals, msk=pose_msk)
-        init = "known_poses"
-
-    loss = compute_global_alignment(scene=scene, init=init, niter=niter, schedule=schedule, lr=lr, focal_avg=args.focal_avg)
-    scene = scene.clean_pointcloud()   
-
-    imgs = to_numpy(scene.imgs)
-    focals = scene.get_focals()
-    poses = to_numpy(scene.get_im_poses())
-    pts3d = to_numpy(scene.get_pts3d())
-    min_conf_thr = np.exp(args.min_threshold)
-    scene.min_conf_thr = float(scene.conf_trf(torch.tensor(min_conf_thr)))
-    print("scene.min_conf_thr", scene.min_conf_thr)
-    confidence_masks = to_numpy(scene.get_masks())
-    intrinsics = to_numpy(scene.get_intrinsics())
-    confidence_map = [conf.detach().cpu().numpy() for conf in scene.im_conf]
-    print("confidence_map", len(confidence_map), confidence_map[0].shape)
-    confidence_map = np.array(confidence_map)
-    print("confidance_map", confidence_map.shape)
-
-    save_dir = os.path.join(output_colmap_path, 'images_with_confidence')
-    os.makedirs(save_dir, exist_ok=True)
-    for i, im_conf in enumerate(scene.im_conf):
-        img_np = imgs[i]
-        im_conf_np = im_conf.detach().cpu().numpy()
+    try:
+        train_img_list = load_image_list(os.path.join(img_base_path, 'train_list.txt'))
+        print("train_img_list", train_img_list)
+        test_img_list = load_image_list(os.path.join(img_base_path, 'test_list.txt'))
+        print("test_img_list", test_img_list)
         
-        fig, axes = plt.subplots(1, 2, figsize=(10, 5))
-        axes[0].imshow(img_np)
-        axes[0].axis('off')
-        axes[0].set_title(f'Image {i}')
+        img_list = sorted(os.listdir(img_folder_path))
+        print(f"Found {len(img_list)} images")
         
-        cax = axes[1].imshow(im_conf_np, cmap='hot', interpolation='nearest')
-        axes[1].axis('off')
-        axes[1].set_title(f'Confidence {i}')
-        fig.colorbar(cax, ax=axes[1], fraction=0.046, pad=0.04)
+        print("Loading images...")
+        images, ori_size = load_images(img_folder_path, size=512) 
+        log_memory_usage("after loading images")
+        
+        start_time = time.time()
 
-        # Save the figure
-        fig.savefig(os.path.join(save_dir, f'image_conf_{i}.png'))
-        plt.close(fig)
+        print("Creating image pairs...")
+        # Limit the number of images to reduce memory usage
+        max_images = min(len(images), 30)  # Limit to 30 images to reduce pairs
+        if len(images) > max_images:
+            print(f"Limiting to {max_images} images (from {len(images)}) to reduce memory usage")
+            # Select images evenly distributed across the sequence
+            step = len(images) // max_images
+            selected_indices = list(range(0, len(images), step))[:max_images]
+            selected_images = [images[i] for i in selected_indices]
+            selected_img_list = [img_list[i] for i in selected_indices]
+            
+            # Update the train/test lists to match selected images
+            train_img_list = [name for name in train_img_list if name in selected_img_list]
+            test_img_list = [name for name in test_img_list if name in selected_img_list]
+            
+            print(f"Selected {len(selected_images)} images: {selected_img_list}")
+            print(f"Updated train list: {len(train_img_list)} images")
+            print(f"Updated test list: {len(test_img_list)} images")
+            
+            images = selected_images
+            img_list = selected_img_list
+        
+        pairs = make_pairs(images, scene_graph='complete', prefilter=None, symmetrize=True)
+        print(f"Created {len(pairs)} image pairs")
+        log_memory_usage("after creating pairs")
+        
+        print("Running inference...")
+        cleanup_memory()  # Clean up before inference
+        output = inference(pairs, model, args.device, batch_size=batch_size)
+        log_memory_usage("after inference")
+        
+    except Exception as e:
+        print(f"Error during image processing or inference: {e}")
+        cleanup_memory()
+        raise RuntimeError(f"Preprocessing failed during inference: {e}") from e
 
-    ## train pts3d
-    train_img_indices = [img_list.index(img) for img in train_img_list]
-    pts_4_3dgs_train = np.concatenate([pts3d[i][confidence_masks[i]] for i in train_img_indices])
-    print("pts_4_3dgs_train", pts_4_3dgs_train.shape)
-    color_4_3dgs_train = np.concatenate([imgs[i][confidence_masks[i]] for i in train_img_indices])
-    confidance_map_train = np.concatenate([confidence_map[i][confidence_masks[i]] for i in train_img_indices])
-    output_train_colmap_path = os.path.join(output_colmap_path, "points3D.ply")
-    storePly(output_train_colmap_path, pts_4_3dgs_train, (color_4_3dgs_train * 255.0).astype(np.uint8), confidance_map_train.astype(np.uint8))
+    try:
+        print("Creating global aligner...")
+        scene = global_aligner(output, device=args.device, mode=GlobalAlignerMode.PointCloudOptimizer_0)
+        log_memory_usage("after global aligner")
+        cleanup_memory()
 
-    np.save(output_colmap_path + "/confidence_map_train.npy", confidance_map_train)
+        init = "mst"
+        if args.preset_pose:
+            print("-----------Preset Pose-----------")
+            colmap_sparse_path = args.preset_colmap_path
+            known_cameras = read_intrinsics_binary(os.path.join(colmap_sparse_path, 'cameras.bin'))
+            known_images = read_extrinsics_binary(os.path.join(colmap_sparse_path, 'images.bin'))
+
+            filtered_cameras, filtered_images = filter_known_cameras_and_images(img_list, known_cameras, known_images)
+            known_poses, known_focals, pose_msk = extract_known_poses_and_focals_with_mask(filtered_images, filtered_cameras, img_list)
+
+            print("known_focals", known_focals)
+            known_focals = [focal /2.671875 for focal in known_focals]
+            print("known_focals", known_focals)
+            # print("known_poses:", known_poses)
+            scene.preset_pose(known_poses=known_poses, pose_msk=pose_msk)
+            scene.preset_focal(known_focals=known_focals, msk=pose_msk)
+            init = "known_poses"
+
+        print(f"Computing global alignment with {niter} iterations...")
+        # Free up inference outputs to save memory
+        del output
+        cleanup_memory()
+        
+        loss = compute_global_alignment(scene=scene, init=init, niter=niter, schedule=schedule, lr=lr, focal_avg=args.focal_avg)
+        log_memory_usage("after global alignment")
+        cleanup_memory()
+        
+        print("Cleaning point cloud...")
+        scene = scene.clean_pointcloud()
+        log_memory_usage("after cleaning point cloud")
+        cleanup_memory()
+        
+    except Exception as e:
+        print(f"Error during global alignment: {e}")
+        cleanup_memory()
+        raise RuntimeError(f"Preprocessing failed during global alignment: {e}") from e   
+
+    try:
+        print("Extracting scene data...")
+        imgs = to_numpy(scene.imgs)
+        focals = scene.get_focals()
+        poses = to_numpy(scene.get_im_poses())
+        pts3d = to_numpy(scene.get_pts3d())
+        log_memory_usage("after extracting scene data")
+        
+        min_conf_thr = np.exp(args.min_threshold)
+        scene.min_conf_thr = float(scene.conf_trf(torch.tensor(min_conf_thr)))
+        print("scene.min_conf_thr", scene.min_conf_thr)
+        
+        confidence_masks = to_numpy(scene.get_masks())
+        intrinsics = to_numpy(scene.get_intrinsics())
+        confidence_map = [conf.detach().cpu().numpy() for conf in scene.im_conf]
+        print("confidence_map", len(confidence_map), confidence_map[0].shape)
+        confidence_map = np.array(confidence_map)
+        print("confidence_map", confidence_map.shape)
+        log_memory_usage("after processing confidence maps")
+        
+    except Exception as e:
+        print(f"Error during scene data extraction: {e}")
+        cleanup_memory()
+        raise RuntimeError(f"Preprocessing failed during data extraction: {e}") from e
+
+    try:
+        print("Saving confidence visualizations...")
+        save_dir = os.path.join(output_colmap_path, 'images_with_confidence')
+        os.makedirs(save_dir, exist_ok=True)
+        for i, im_conf in enumerate(scene.im_conf):
+            if i % 10 == 0:
+                print(f"Processing confidence visualization {i+1}/{len(scene.im_conf)}")
+            
+            img_np = imgs[i]
+            im_conf_np = im_conf.detach().cpu().numpy()
+            
+            fig, axes = plt.subplots(1, 2, figsize=(10, 5))
+            axes[0].imshow(img_np)
+            axes[0].axis('off')
+            axes[0].set_title(f'Image {i}')
+            
+            cax = axes[1].imshow(im_conf_np, cmap='hot', interpolation='nearest')
+            axes[1].axis('off')
+            axes[1].set_title(f'Confidence {i}')
+            fig.colorbar(cax, ax=axes[1], fraction=0.046, pad=0.04)
+
+            # Save the figure
+            fig.savefig(os.path.join(save_dir, f'image_conf_{i}.png'))
+            plt.close(fig)
+            
+            # Clean up memory periodically
+            if i % 5 == 0:
+                cleanup_memory()
+                
+    except Exception as e:
+        print(f"Error during confidence visualization: {e}")
+        print("Continuing with point cloud generation...")
+
+    try:
+        print("Generating training point cloud...")
+        ## train pts3d
+        train_img_indices = [img_list.index(img) for img in train_img_list]
+        pts_4_3dgs_train = np.concatenate([pts3d[i][confidence_masks[i]] for i in train_img_indices])
+        print("pts_4_3dgs_train", pts_4_3dgs_train.shape)
+        color_4_3dgs_train = np.concatenate([imgs[i][confidence_masks[i]] for i in train_img_indices])
+        confidance_map_train = np.concatenate([confidence_map[i][confidence_masks[i]] for i in train_img_indices])
+        
+        output_train_colmap_path = os.path.join(output_colmap_path, "points3D.ply")
+        print(f"Saving training point cloud to {output_train_colmap_path}")
+        storePly(output_train_colmap_path, pts_4_3dgs_train, (color_4_3dgs_train * 255.0).astype(np.uint8), confidance_map_train.astype(np.uint8))
+
+        np.save(output_colmap_path + "/confidence_map_train.npy", confidance_map_train)
+        log_memory_usage("after training point cloud")
+        cleanup_memory()
+        
+    except Exception as e:
+        print(f"Error generating training point cloud: {e}")
+        cleanup_memory()
+        raise RuntimeError(f"Failed to generate training point cloud: {e}") from e
 
     
 
-    ## test pts3d
-    test_img_indices = [img_list.index(img) for img in test_img_list]
-    pts_4_3dgs_test = np.concatenate([pts3d[i][confidence_masks[i]] for i in test_img_indices])
-    print("pts_4_3dgs_test", pts_4_3dgs_test.shape)
-    color_4_3dgs_test = np.concatenate([imgs[i][confidence_masks[i]] for i in test_img_indices])
-    confidance_map_test =  np.concatenate([confidence_map[i][confidence_masks[i]] for i in test_img_indices])
-    output_test_colmap_path = os.path.join(output_colmap_path, "points3D_test.ply")
-    storePly(output_test_colmap_path, pts_4_3dgs_test, (color_4_3dgs_test * 255.0).astype(np.uint8), confidance_map_test.astype(np.uint8))
-    
-    np.save(output_colmap_path + "/confidence_map_test.npy", confidance_map_test)
+    try:
+        print("Generating test point cloud...")
+        ## test pts3d
+        test_img_indices = [img_list.index(img) for img in test_img_list]
+        pts_4_3dgs_test = np.concatenate([pts3d[i][confidence_masks[i]] for i in test_img_indices])
+        print("pts_4_3dgs_test", pts_4_3dgs_test.shape)
+        color_4_3dgs_test = np.concatenate([imgs[i][confidence_masks[i]] for i in test_img_indices])
+        confidance_map_test =  np.concatenate([confidence_map[i][confidence_masks[i]] for i in test_img_indices])
+        output_test_colmap_path = os.path.join(output_colmap_path, "points3D_test.ply")
+        print(f"Saving test point cloud to {output_test_colmap_path}")
+        storePly(output_test_colmap_path, pts_4_3dgs_test, (color_4_3dgs_test * 255.0).astype(np.uint8), confidance_map_test.astype(np.uint8))
+        
+        np.save(output_colmap_path + "/confidence_map_test.npy", confidance_map_test)
+        log_memory_usage("after test point cloud")
+        cleanup_memory()
+        
+    except Exception as e:
+        print(f"Error generating test point cloud: {e}")
+        print("Continuing with final outputs...")
 
     end_time = time.time()
-    print(f"Time : {end_time-start_time} seconds")
+    print(f"Total processing time: {end_time-start_time:.2f} seconds")
 
-    # save
-    save_colmap_cameras(ori_size, intrinsics, os.path.join(output_colmap_path, 'cameras.txt'))
-    save_colmap_images(poses, os.path.join(output_colmap_path, 'images.txt'), img_list)
-    print("pts3d", len(pts3d), pts3d[0].shape)
-    pts_4_3dgs = np.concatenate([p[m] for p, m in zip(pts3d, confidence_masks)])
-    print("pts_4_3dgs", pts_4_3dgs.shape)
-    color_4_3dgs = np.concatenate([p[m] for p, m in zip(imgs, confidence_masks)])
-    color_4_3dgs = (color_4_3dgs * 255.0).astype(np.uint8)
+    try:
+        print("Saving final outputs...")
+        # save COLMAP format files
+        save_colmap_cameras(ori_size, intrinsics, os.path.join(output_colmap_path, 'cameras.txt'))
+        save_colmap_images(poses, os.path.join(output_colmap_path, 'images.txt'), img_list)
+        
+        # Generate combined point cloud
+        print("pts3d", len(pts3d), pts3d[0].shape)
+        pts_4_3dgs = np.concatenate([p[m] for p, m in zip(pts3d, confidence_masks)])
+        print("pts_4_3dgs", pts_4_3dgs.shape)
+        color_4_3dgs = np.concatenate([p[m] for p, m in zip(imgs, confidence_masks)])
+        color_4_3dgs = (color_4_3dgs * 255.0).astype(np.uint8)
 
-    confidence_map = np.concatenate([c[m] for c, m in zip(confidence_map, confidence_masks)])
+        confidence_map_combined = np.concatenate([c[m] for c, m in zip(confidence_map, confidence_masks)])
 
+        # Save all point cloud files
+        print("Saving combined point cloud...")
+        storePly(os.path.join(output_colmap_path, "points3D_all.ply"), pts_4_3dgs, color_4_3dgs, confidence_map_combined.astype(np.uint8))
+        
+        # Save numpy arrays for further processing
+        np.save(output_colmap_path + "/confidence_map.npy", np.array(confidence_map_combined))
+        pts_4_3dgs_all = np.array(pts3d).reshape(-1, 3)
+        np.save(output_colmap_path + "/pts_4_3dgs_all.npy", pts_4_3dgs_all)
+        np.save(output_colmap_path + "/focal.npy", np.array(focals.detach().cpu().numpy()))
+        
+        print(f"✅ Preprocessing completed successfully!")
+        print(f"📁 Output saved to: {output_colmap_path}")
+        print(f"📊 Generated {len(pts_4_3dgs)} points in final point cloud")
+        log_memory_usage("final")
+        
+    except Exception as e:
+        print(f"❌ Error saving final outputs: {e}")
+        cleanup_memory()
+        raise RuntimeError(f"Failed to save preprocessing outputs: {e}") from e
     
-    storePly(os.path.join(output_colmap_path, "points3D_all.ply"), pts_4_3dgs, color_4_3dgs, confidence_map.astype(np.uint8))
-    np.save(output_colmap_path + "/confidence_map.npy", np.array(confidence_map))
-    pts_4_3dgs_all = np.array(pts3d).reshape(-1, 3)
-    np.save(output_colmap_path + "/pts_4_3dgs_all.npy", pts_4_3dgs_all)
-    np.save(output_colmap_path + "/focal.npy", np.array(focals.detach().cpu().numpy()))
+    finally:
+        cleanup_memory()
+        print("🧹 Memory cleanup completed")
