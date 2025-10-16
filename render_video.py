@@ -13,9 +13,8 @@ from arguments import ModelParams, PipelineParams, get_combined_args
 from gaussian_renderer import GaussianModel
 from utils.pose_utils import get_tensor_from_camera
 from utils.camera_utils import visualizer
-import cv2
 import numpy as np
-import imageio
+import imageio.v2 as imageio
 from scipy.spatial.transform import Rotation as R
 import splines
 import splines.quaternion

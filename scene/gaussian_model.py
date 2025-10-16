@@ -171,6 +171,31 @@ class GaussianModel:
 
     def create_from_pcd(self, pcd : BasicPointCloud, spatial_lr_scale : float):
         self.spatial_lr_scale = spatial_lr_scale
+
+        # AEREUS MEMORY PATCH: Subsample initial points if too many
+        # This prevents OOM errors on GPUs with limited memory
+        # Set DRONESPLAT_MAX_POINTS environment variable to override (e.g., export DRONESPLAT_MAX_POINTS=10000000)
+        # Set to 0 to disable subsampling entirely
+        import os
+        MAX_INITIAL_POINTS = int(os.environ.get('DRONESPLAT_MAX_POINTS', 2500000))
+        num_points = len(pcd.points)
+
+        if MAX_INITIAL_POINTS > 0 and num_points > MAX_INITIAL_POINTS:
+            import numpy as np
+            print(f"⚠️  Initial point cloud has {num_points:,} points, subsampling to {MAX_INITIAL_POINTS:,} for memory efficiency")
+            indices = np.random.choice(num_points, MAX_INITIAL_POINTS, replace=False)
+            indices = np.sort(indices)  # Keep spatial coherence
+
+            # Create subsampled point cloud
+            from utils.graphics_utils import BasicPointCloud
+            pcd = BasicPointCloud(
+                points=np.asarray(pcd.points)[indices],
+                colors=np.asarray(pcd.colors)[indices],
+                normals=np.asarray(pcd.normals)[indices] if pcd.normals is not None else None
+            )
+            print(f"✓ Subsampled to {len(pcd.points):,} points")
+        # END AEREUS MEMORY PATCH
+
         fused_point_cloud = torch.tensor(np.asarray(pcd.points)).float().cuda() # (P, 3)
         fused_color = RGB2SH(torch.tensor(np.asarray(pcd.colors)).float().cuda()) # (P, 3)
         features = torch.zeros((fused_color.shape[0], 3, (self.max_sh_degree + 1) ** 2)).float().cuda() # (P, 3, 16)

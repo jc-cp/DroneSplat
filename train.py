@@ -195,12 +195,33 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         gt_image = viewpoint_cam.original_image.cuda()
 
         if args.use_masks:
-            # load mask
-            mask_name = viewpoint_cam.image_name + ".jpg"
-            mask_img = Image.open(os.path.join(masks_path, mask_name))
-            mask_img = np.array(mask_img)
-            img_name = viewpoint_cam.image_name + ".jpg"
-            label_map_for_image = label_maps.get(img_name)
+            # load mask - try to match actual image extension
+            # First check what extension the actual image has
+            import glob
+            possible_extensions = ['.png', '.jpg', '.jpeg', '.JPG', '.PNG', '.JPEG']
+            mask_name = None
+            img_name = None
+
+            # Find mask file with correct extension
+            for ext in possible_extensions:
+                candidate_mask = os.path.join(masks_path, viewpoint_cam.image_name + ext)
+                if os.path.exists(candidate_mask):
+                    mask_name = viewpoint_cam.image_name + ext
+                    break
+
+            # If mask exists, load it
+            if mask_name:
+                mask_img = Image.open(os.path.join(masks_path, mask_name))
+                mask_img = np.array(mask_img)
+
+            # Try to find label map with any extension
+            label_map_for_image = None
+            for ext in possible_extensions:
+                img_name_candidate = viewpoint_cam.image_name + ext
+                if img_name_candidate in label_maps:
+                    label_map_for_image = label_maps.get(img_name_candidate)
+                    img_name = img_name_candidate
+                    break
 
         # Loss
         gt_image = viewpoint_cam.original_image.cuda()
@@ -226,7 +247,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 except Exception as _e:
                     pass
 
-        if args.use_masks and iteration > args.mask_start_iter:
+        if args.use_masks and label_map_for_image is not None and iteration > args.mask_start_iter:
                 loss = (1.0 - opt.lambda_dssim) * (Ll1 * heatmap_binary).mean() + opt.lambda_dssim * (ssim_value * heatmap_binary).mean()
         else:
             loss = (1.0 - opt.lambda_dssim) * Ll1.mean() + opt.lambda_dssim * ssim_value.mean()
